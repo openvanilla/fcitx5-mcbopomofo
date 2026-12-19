@@ -23,7 +23,9 @@
 
 #include "ParselessPhraseDB.h"
 
+#include <bit>
 #include <cassert>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -31,20 +33,46 @@
 #ifdef ENABLE_EXPERIMENTAL_SIMD_SUPPORT_NEON
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
-
-#include <cstdint>
 #else
 #error ARM NEON support required
 #endif
+#endif
+
+// Only enable SWAR support for 64-bit by default because 32-bit targets need
+// two registers per 64-bit word.
+#if defined(__aarch64__) || defined(__x86_64__)
+#define ENABLE_SWAR_SUPPORT
+#endif
+
+#if defined(ENABLE_EXPERIMENTAL_SIMD_SUPPORT_NEON) || \
+    defined(ENABLE_SWAR_SUPPORT)
+#define ENABLE_SIMD_SUPPORT
 #endif
 
 namespace McBopomofo {
 
 namespace {
 
+// The search loops below look at kBlockSize bytes at a time. Each backend
+// provides RepeatCharacter, which copies a character into every lane (byte)
+// once before a loop, MarkMatchingBytes, which makes the lanes of a block that
+// equal the repeated character non-zero, and FirstNonZeroLane and
+// LastNonZeroLane, which locate those lanes. When no lane is non-zero,
+// FirstNonZeroLane returns kBlockSize and LastNonZeroLane returns -1.
 #ifdef ENABLE_EXPERIMENTAL_SIMD_SUPPORT_NEON
 
-int FirstNonZeroLane16(uint8x16_t value) {
+constexpr int kBlockSize = 16;
+
+uint8x16_t RepeatCharacter(char character) {
+  return vdupq_n_u8(static_cast<uint8_t>(character));
+}
+
+uint8x16_t MarkMatchingBytes(const char* block, uint8x16_t characters) {
+  return vceqq_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(block)),
+                  characters);
+}
+
+int FirstNonZeroLane(uint8x16_t value) {
   // value must be a comparison mask whose lanes are either 0x00 or 0xff.
   // Taking the maximum across the reversed masked lane indices locates the
   // first matching lane and avoids a scalar loop.
@@ -55,7 +83,7 @@ int FirstNonZeroLane16(uint8x16_t value) {
   return 16 - static_cast<int>(vmaxvq_u8(vandq_u8(value, laneIndices)));
 }
 
-int LastNonZeroLane16(uint8x16_t value) {
+int LastNonZeroLane(uint8x16_t value) {
   // value must be a comparison mask whose lanes are either 0x00 or 0xff.
   // Taking the maximum across the masked lane indices locates the last matching
   // lane and avoids a scalar loop that compilers may expand into up to 16 umov
@@ -67,21 +95,67 @@ int LastNonZeroLane16(uint8x16_t value) {
   return static_cast<int>(vmaxvq_u8(vandq_u8(value, laneIndices))) - 1;
 }
 
+#elif defined(ENABLE_SWAR_SUPPORT)
+
+// The scalar paths below use SWAR (SIMD within a register)
+// We look at 8 bytes at a time with plain 64-bit arithmetic.
+constexpr int kBlockSize = 8;
+constexpr bool kIsLittleEndian = std::endian::native == std::endian::little;
+
+// https://graphics.stanford.edu/~seander/bithacks.html
+// "Determine if a word has a byte equal to n"
+// #define hasvalue(x,n) (haszero((x) ^ (~0UL/255 * (n))))
+
+uint64_t RepeatCharacter(char character) {
+  constexpr uint64_t kOnes = 0x0101010101010101;   // ~0UL/255
+  return kOnes * static_cast<uint8_t>(character);  // ~0UL/255 * (n)
+}
+
+uint64_t MarkMatchingBytes(const char* ptr, uint64_t characters) {
+  uint64_t word;
+  std::memcpy(&word, ptr, sizeof(word));
+  word ^= characters;  // (x) ^ (~0UL/255 * (n))
+
+  // "Determine if a word has a zero byte"
+  // We use the "Fewer operations" form "hasZeroByte" instead of "haszero"
+  // because "haszero" can also mark a 0x01 byte above a zero byte.
+
+  // unsigned int v; // 32-bit word to check if any 8-bit byte in it is 0
+  // bool hasZeroByte = ~((((v & 0x7F7F7F7F) + 0x7F7F7F7F) | v) | 0x7F7F7F7F);
+  constexpr uint64_t kLowBits = 0x7f7f7f7f7f7f7f7f;  // Extend to 64-bit
+  return ~((((word & kLowBits) + kLowBits) | word) | kLowBits);
+}
+
+// The byte that comes first in memory is the least significant one on a
+// little-endian machine and the most significant one on a big-endian machine,
+// so the two functions below swap the direction in which they count.
+int FirstNonZeroLane(uint64_t marks) {
+  const int zeroBits =
+      kIsLittleEndian ? std::countr_zero(marks) : std::countl_zero(marks);
+  return zeroBits / 8;
+}
+
+int LastNonZeroLane(uint64_t marks) {
+  const int zeroBits =
+      kIsLittleEndian ? std::countl_zero(marks) : std::countr_zero(marks);
+  return kBlockSize - 1 - (zeroBits / 8);
+}
+
 #endif
 
 const char* FindNextCharacter(const char* position, const char* end,
                               char character) {
   const char* cursor = position;
 
-#ifdef ENABLE_EXPERIMENTAL_SIMD_SUPPORT_NEON
-  const uint8x16_t characters = vdupq_n_u8(static_cast<uint8_t>(character));
-  while (end - cursor >= 16) {
-    const uint8x16_t block = vld1q_u8(reinterpret_cast<const uint8_t*>(cursor));
-    const int positionInBlock = FirstNonZeroLane16(vceqq_u8(block, characters));
-    if (positionInBlock != 16) {
+#ifdef ENABLE_SIMD_SUPPORT
+  const auto characters = RepeatCharacter(character);
+  while (end - cursor >= kBlockSize) {
+    const int positionInBlock =
+        FirstNonZeroLane(MarkMatchingBytes(cursor, characters));
+    if (positionInBlock != kBlockSize) {
       return cursor + positionInBlock;
     }
-    cursor += 16;
+    cursor += kBlockSize;
   }
 #endif
 
@@ -94,13 +168,12 @@ const char* FindNextCharacter(const char* position, const char* end,
 const char* FindLineStart(const char* begin, const char* position) {
   const char* cursor = position;
 
-#ifdef ENABLE_EXPERIMENTAL_SIMD_SUPPORT_NEON
-  const uint8x16_t linefeeds = vdupq_n_u8(static_cast<uint8_t>('\n'));
-  while (cursor - begin >= 16) {
-    const char* blockStart = cursor - 16;
-    const uint8x16_t block =
-        vld1q_u8(reinterpret_cast<const uint8_t*>(blockStart));
-    const int positionInBlock = LastNonZeroLane16(vceqq_u8(block, linefeeds));
+#ifdef ENABLE_SIMD_SUPPORT
+  const auto linefeeds = RepeatCharacter('\n');
+  while (cursor - begin >= kBlockSize) {
+    const char* blockStart = cursor - kBlockSize;
+    const int positionInBlock =
+        LastNonZeroLane(MarkMatchingBytes(blockStart, linefeeds));
     if (positionInBlock >= 0) {
       return blockStart + positionInBlock + 1;
     }
